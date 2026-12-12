@@ -25,3 +25,6 @@ results/
 .ipynb_checkpoints/
 .DS_Store
 Thumbs.db
+
+# Local agent skills (not project source)
+.github/skills/
