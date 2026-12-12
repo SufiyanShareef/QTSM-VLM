@@ -220,6 +220,32 @@ class TestQueryGuidedTokenPruner(unittest.TestCase):
         self.assertFalse(out.pruned_visual_tokens.requires_grad)
         self.assertGreater(mean_ms, 0.0)
 
+    def test_multi_tile_smoothing_and_4d_qk_saliency(self) -> None:
+        # Multi-tile 13 * (8x8) = 832 tokens (matching SmolVLM-500M)
+        pruner = QueryGuidedTokenPruner(
+            pruning_ratio=0.50,
+            use_spatial_smoothing=True,
+            spatial_alpha=0.5,
+            tile_shape=(8, 8),
+        )
+        raw = torch.zeros(1, 832)
+        raw[0, 63] = 1.0  # Bottom-right corner of tile 0
+        smoothed = pruner._apply_spatial_smoothing(raw)
+        # Tile boundary must not bleed into index 64 (top-left of tile 1)
+        self.assertEqual(smoothed[0, 64].item(), 0.0)
+        # Neighbor index 62 inside tile 0 receives smoothed weight
+        self.assertGreater(smoothed[0, 62].item(), 0.0)
+
+        # 4D multi-head Q/K saliency
+        x_v = torch.randn(1, 832, 64)
+        x_t = torch.randn(1, 10, 64)
+        k_4d = torch.randn(1, 4, 832, 16)
+        q_4d = torch.randn(1, 4, 10, 16)
+        saliency = pruner.compute_saliency_from_qk(k_4d, q_4d, tile_shape=(8, 8))
+        self.assertEqual(saliency.shape, (1, 832))
+        out = pruner(x_v, x_t, precomputed_saliency=saliency)
+        self.assertEqual(out.pruned_visual_tokens.shape, (1, 416, 64))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

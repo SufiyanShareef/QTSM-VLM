@@ -429,6 +429,41 @@ class TestModelWrappers(unittest.TestCase):
         self.assertEqual(out_modular["encoded_pos"], 16)
         self.assertEqual(modular_model.last_prefill_tokens, 16)
 
+    def test_smolvlm_layer0_qk_and_special_token_filtering(self) -> None:
+        model = _DummySmolVLMForConditionalGeneration(hidden_dim=64)
+        # Attach a mock GQA Layer-0 (4 query heads, 2 kv heads, head_dim=16)
+        attn = SimpleNamespace(
+            head_dim=16,
+            q_proj=nn.Linear(64, 64, bias=False),
+            k_proj=nn.Linear(64, 32, bias=False),
+        )
+        layer0 = SimpleNamespace(input_layernorm=nn.LayerNorm(64), self_attn=attn)
+        model.model.text_model.layers = [layer0]
+        model.model.image_seq_len = 64
+
+        mock_processor = SimpleNamespace(
+            tokenizer=SimpleNamespace(all_special_ids=[0, 1, 10, 11, 99])
+        )
+        # 2 * 64 = 128 visual tokens + [10, 11] excluded template tokens + 4 question tokens
+        input_ids = torch.tensor([[10] + [99] * 128 + [11, 21, 22, 23, 24]])
+        attention_mask = torch.ones_like(input_ids)
+        pixel_values = torch.randn(1, 128, 16)
+
+        pruner = QueryGuidedTokenPruner(pruning_ratio=0.5, training_free=True)
+        wrapper = QTSMSmolVLMWrapper(
+            model, pruner, processor=mock_processor, use_llm_layer0=True
+        )
+        prepared = wrapper.prepare_pruned_inputs(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            attention_mask=attention_mask,
+        )
+        # 64 kept visual tokens + 6 non-visual tokens = 70
+        self.assertEqual(prepared["inputs_embeds"].shape, (1, 70, 64))
+        self.assertEqual(wrapper.tile_shape, (8, 8))
+        # Excluded special template IDs [10, 11] should leave only 4 question tokens
+        self.assertEqual(wrapper.last_telemetry.num_text_tokens, 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

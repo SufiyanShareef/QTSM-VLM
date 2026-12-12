@@ -58,6 +58,7 @@ class QueryGuidedTokenPruner(nn.Module):
         use_spatial_smoothing: bool = True,
         spatial_alpha: float = 0.85,
         preserve_order: bool = True,
+        tile_shape: Optional[Tuple[int, int]] = None,
     ) -> None:
         """Initialize QueryGuidedTokenPruner.
 
@@ -106,6 +107,7 @@ class QueryGuidedTokenPruner(nn.Module):
         self.use_spatial_smoothing = bool(use_spatial_smoothing)
         self.spatial_alpha = float(spatial_alpha)
         self.preserve_order = bool(preserve_order)
+        self.tile_shape = tile_shape
 
         if self.training_free:
             self.proj_dim = hidden_dim
@@ -145,6 +147,7 @@ class QueryGuidedTokenPruner(nn.Module):
         text_tokens: torch.Tensor,
         text_mask: Optional[torch.Tensor] = None,
         spatial_shape: Optional[Tuple[int, int]] = None,
+        tile_shape: Optional[Tuple[int, int]] = None,
     ) -> torch.Tensor:
         """Compute (and optionally spatially smooth) visual saliency scores.
 
@@ -199,19 +202,70 @@ class QueryGuidedTokenPruner(nn.Module):
             saliency = torch.bmm(vis_norm, txt_norm.transpose(1, 2)).squeeze(-1)  # (B, N_v)
 
         if self.use_spatial_smoothing and self.spatial_alpha < 1.0:
-            saliency = self._apply_spatial_smoothing(saliency, spatial_shape)
+            saliency = self._apply_spatial_smoothing(
+                saliency, spatial_shape=spatial_shape, tile_shape=tile_shape
+            )
 
+        return saliency
+
+    def compute_saliency_from_qk(
+        self,
+        visual_keys: torch.Tensor,
+        text_queries: torch.Tensor,
+        text_mask: Optional[torch.Tensor] = None,
+        spatial_shape: Optional[Tuple[int, int]] = None,
+        tile_shape: Optional[Tuple[int, int]] = None,
+    ) -> torch.Tensor:
+        """Compute cross-modal saliency from pre-projected Q/K tensors.
+
+        Supports 3D (B, N, d_k) or 4D multi-head (B, H, N, d_h) inputs, e.g.
+        extracted from an LLM's frozen Layer-0 ``k_proj`` and ``q_proj``.
+        """
+        if visual_keys.ndim == 3 and text_queries.ndim == 3:
+            d_k = visual_keys.shape[-1]
+            logits = torch.bmm(visual_keys, text_queries.transpose(1, 2)) / math.sqrt(d_k)
+            attn = F.softmax(logits.float(), dim=1).to(dtype=visual_keys.dtype)
+            if text_mask is not None:
+                mask = text_mask.to(dtype=attn.dtype, device=attn.device)
+                attn = attn * mask.unsqueeze(1)
+            saliency = attn.sum(dim=2)
+        elif visual_keys.ndim == 4 and text_queries.ndim == 4:
+            d_h = visual_keys.shape[-1]
+            # (B, H, N_v, d_h) @ (B, H, d_h, N_t) -> (B, H, N_v, N_t)
+            logits = torch.matmul(visual_keys, text_queries.transpose(-1, -2)) / math.sqrt(d_h)
+            attn = F.softmax(logits.float(), dim=-2).to(dtype=visual_keys.dtype)
+            if text_mask is not None:
+                mask = text_mask.to(dtype=attn.dtype, device=attn.device).view(
+                    attn.shape[0], 1, 1, attn.shape[-1]
+                )
+                attn = attn * mask
+            # Sum relevance across query tokens, average across attention heads.
+            saliency = attn.sum(dim=-1).mean(dim=1)
+        else:
+            raise ValueError(
+                "visual_keys and text_queries must both be 3D (B, N, d) or 4D (B, H, N, d_h), "
+                f"got {visual_keys.shape} and {text_queries.shape}"
+            )
+
+        if self.use_spatial_smoothing and self.spatial_alpha < 1.0:
+            saliency = self._apply_spatial_smoothing(
+                saliency, spatial_shape=spatial_shape, tile_shape=tile_shape
+            )
         return saliency
 
     def _apply_spatial_smoothing(
         self,
         saliency: torch.Tensor,
         spatial_shape: Optional[Tuple[int, int]] = None,
+        tile_shape: Optional[Tuple[int, int]] = None,
     ) -> torch.Tensor:
-        """Apply 8-connected 2D spatial context regularization."""
+        """Apply 8-connected 2D spatial context regularization (single grid or multi-tile)."""
         bsz, num_vis = saliency.shape
         if num_vis <= 1:
             return saliency
+
+        eff_tile = tile_shape if tile_shape is not None else self.tile_shape
+        num_tiles = 1
 
         if spatial_shape is not None:
             height, width = spatial_shape
@@ -219,6 +273,16 @@ class QueryGuidedTokenPruner(nn.Module):
                 raise ValueError(
                     f"spatial_shape {spatial_shape} does not match N_v={num_vis}"
                 )
+        elif eff_tile is not None and eff_tile[0] * eff_tile[1] > 1:
+            t_h, t_w = eff_tile
+            if num_vis % (t_h * t_w) == 0:
+                num_tiles = num_vis // (t_h * t_w)
+                height, width = t_h, t_w
+            else:
+                side = math.isqrt(num_vis)
+                if side * side != num_vis:
+                    return saliency
+                height, width = side, side
         else:
             side = math.isqrt(num_vis)
             if side * side != num_vis:
@@ -227,7 +291,7 @@ class QueryGuidedTokenPruner(nn.Module):
             height, width = side, side
 
         kernel = self.spatial_kernel.to(dtype=saliency.dtype, device=saliency.device)
-        s_grid = saliency.view(bsz, 1, height, width)
+        s_grid = saliency.view(bsz * num_tiles, 1, height, width)
 
         neighbor_sum = F.conv2d(s_grid, kernel, padding=1)
         ones_grid = torch.ones(
@@ -252,8 +316,10 @@ class QueryGuidedTokenPruner(nn.Module):
         text_tokens: torch.Tensor,
         text_mask: Optional[torch.Tensor] = None,
         spatial_shape: Optional[Tuple[int, int]] = None,
+        tile_shape: Optional[Tuple[int, int]] = None,
         pruning_ratio: Optional[float] = None,
         return_concat: bool = False,
+        precomputed_saliency: Optional[torch.Tensor] = None,
     ) -> PruningResult:
         """Prune visual tokens guided by textual query saliency.
 
@@ -262,9 +328,12 @@ class QueryGuidedTokenPruner(nn.Module):
             text_tokens: Text query embeddings X_t of shape (B, N_t, d).
             text_mask: Optional valid-token mask for text_tokens of shape (B, N_t).
             spatial_shape: Optional (H, W) 2D grid dimensions for visual_tokens.
+            tile_shape: Optional per-tile (H_t, W_t) grid for multi-tile VLMs.
             pruning_ratio: Optional runtime override for pruning ratio rho.
             return_concat: If True, populates ``concatenated_tokens`` with
                 [X_v_selected || X_t] of shape (B, k + N_t, d).
+            precomputed_saliency: Optional saliency tensor (B, N_v), e.g. from
+                ``compute_saliency_from_qk``.
 
         Returns:
             PruningResult containing pruned tokens, kept indices, saliency scores,
@@ -273,12 +342,16 @@ class QueryGuidedTokenPruner(nn.Module):
         bsz, num_vis, hidden_dim = visual_tokens.shape
         k = self.compute_keep_count(num_vis, pruning_ratio=pruning_ratio)
 
-        saliency = self.compute_saliency(
-            visual_tokens=visual_tokens,
-            text_tokens=text_tokens,
-            text_mask=text_mask,
-            spatial_shape=spatial_shape,
-        )
+        if precomputed_saliency is not None:
+            saliency = precomputed_saliency
+        else:
+            saliency = self.compute_saliency(
+                visual_tokens=visual_tokens,
+                text_tokens=text_tokens,
+                text_mask=text_mask,
+                spatial_shape=spatial_shape,
+                tile_shape=tile_shape,
+            )
 
         if k == num_vis:
             kept_indices = (

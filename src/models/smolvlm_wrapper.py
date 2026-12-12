@@ -13,8 +13,9 @@ Supports two complementary integration paths:
 
 from __future__ import annotations
 
+import math
 import time
-from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 
@@ -71,17 +72,42 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
         pruner: QueryGuidedTokenPruner,
         processor: Optional[Any] = None,
         exclude_query_token_ids: Optional[Sequence[int]] = None,
+        use_llm_layer0: bool = True,
+        tile_shape: Optional[Tuple[int, int]] = None,
     ) -> None:
         super().__init__(model=model, pruner=pruner, processor=processor)
         self.core = getattr(model, "model", model)
         self.image_token_id = self._resolve_image_token_id()
-        self.exclude_query_token_ids = set(exclude_query_token_ids or ())
+        self.exclude_query_token_ids = self._resolve_excluded_token_ids(
+            exclude_query_token_ids
+        )
+        self.use_llm_layer0 = bool(use_llm_layer0)
+        self.tile_shape = tile_shape if tile_shape is not None else self._resolve_tile_shape()
 
         # State used by forward hooks during model.generate()
         self._captured_input_ids: Optional[torch.Tensor] = None
         self._kept_prompt_mask: Optional[torch.Tensor] = None
         self._orig_prompt_len: Optional[int] = None
         self._decode_trim_count: int = 0
+
+    def _resolve_excluded_token_ids(
+        self, explicit_ids: Optional[Sequence[int]]
+    ) -> set[int]:
+        excluded = set(explicit_ids or ())
+        if self.processor is not None:
+            tok = getattr(self.processor, "tokenizer", self.processor)
+            all_special = getattr(tok, "all_special_ids", None)
+            if all_special:
+                excluded.update(int(i) for i in all_special if i is not None)
+        return excluded
+
+    def _resolve_tile_shape(self) -> Optional[Tuple[int, int]]:
+        seq_len = getattr(self.core, "image_seq_len", None)
+        if isinstance(seq_len, int) and seq_len > 1:
+            side = math.isqrt(seq_len)
+            if side * side == seq_len:
+                return (side, side)
+        return None
 
     def _resolve_image_token_id(self) -> int:
         if hasattr(self.core, "image_token_id"):
@@ -169,6 +195,66 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
             query_mask = ~vis_mask_row
         return query_mask
 
+    def _compute_layer0_saliency(
+        self,
+        x_v: torch.Tensor,
+        x_t: torch.Tensor,
+        spatial_shape: Optional[Tuple[int, int]],
+        tile_shape: Optional[Tuple[int, int]],
+    ) -> Optional[torch.Tensor]:
+        """Compute cross-modal saliency via frozen LLM Layer-0 Q/K projections."""
+        if not (
+            self.use_llm_layer0
+            and type(self.pruner) is QueryGuidedTokenPruner
+            and self.pruner.training_free
+        ):
+            return None
+
+        text_model = getattr(self.core, "text_model", None)
+        layers = getattr(text_model, "layers", None) if text_model is not None else None
+        if not layers or len(layers) == 0:
+            return None
+
+        layer0 = layers[0]
+        ln = getattr(layer0, "input_layernorm", None)
+        attn = getattr(layer0, "self_attn", None)
+        if ln is None or attn is None:
+            return None
+        q_proj = getattr(attn, "q_proj", None)
+        k_proj = getattr(attn, "k_proj", None)
+        if q_proj is None or k_proj is None:
+            return None
+
+        target_dtype = q_proj.weight.dtype
+        norm_v = ln(x_v.to(dtype=target_dtype))
+        norm_t = ln(x_t.to(dtype=target_dtype))
+
+        q_states = q_proj(norm_t)  # (B, N_t, H_q * d_h)
+        k_states = k_proj(norm_v)  # (B, N_v, H_kv * d_h)
+
+        head_dim = getattr(attn, "head_dim", None)
+        if head_dim is None:
+            cfg = getattr(attn, "config", None) or getattr(text_model, "config", None)
+            num_heads = getattr(cfg, "num_attention_heads", None)
+            if not num_heads:
+                return None
+            head_dim = q_states.shape[-1] // int(num_heads)
+
+        n_q_heads = q_states.shape[-1] // head_dim
+        n_kv_heads = k_states.shape[-1] // head_dim
+
+        q_4d = q_states.view(q_states.shape[0], q_states.shape[1], n_q_heads, head_dim).transpose(1, 2)
+        k_4d = k_states.view(k_states.shape[0], k_states.shape[1], n_kv_heads, head_dim).transpose(1, 2)
+        if n_kv_heads != n_q_heads and n_q_heads % n_kv_heads == 0:
+            k_4d = k_4d.repeat_interleave(n_q_heads // n_kv_heads, dim=1)
+
+        return self.pruner.compute_saliency_from_qk(
+            visual_keys=k_4d,
+            text_queries=q_4d,
+            spatial_shape=spatial_shape,
+            tile_shape=tile_shape,
+        )
+
     def _prune_merged_sequence(
         self,
         input_ids: torch.Tensor,
@@ -224,12 +310,28 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
 
             # Ensure pruner dtype/device matches embeddings if pruner has weights
             self._sync_pruner_to(x_v)
-            result = self.pruner(
-                visual_tokens=x_v,
-                text_tokens=x_t,
-                spatial_shape=spatial_shape,
-                pruning_ratio=pruning_ratio,
+            eff_tile = self.tile_shape
+            pre_saliency = self._compute_layer0_saliency(
+                x_v, x_t, spatial_shape=spatial_shape, tile_shape=eff_tile
             )
+            if type(self.pruner) is QueryGuidedTokenPruner or hasattr(
+                self.pruner, "tile_shape"
+            ):
+                result = self.pruner(
+                    visual_tokens=x_v,
+                    text_tokens=x_t,
+                    spatial_shape=spatial_shape,
+                    tile_shape=eff_tile,
+                    pruning_ratio=pruning_ratio,
+                    precomputed_saliency=pre_saliency,
+                )
+            else:
+                result = self.pruner(
+                    visual_tokens=x_v,
+                    text_tokens=x_t,
+                    spatial_shape=spatial_shape,
+                    pruning_ratio=pruning_ratio,
+                )
             kept_vis = result.kept_indices[0]  # (k,)
             kept_seq_positions = vis_positions[kept_vis]
 

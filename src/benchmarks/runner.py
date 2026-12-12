@@ -109,6 +109,7 @@ class SmolVLMBackend:
         return cls(model_id=model_id, model=model, processor=processor, device=dev)
 
     def prepare_inputs(self, sample: VQASample) -> Dict[str, Any]:
+        """Tokenize & preprocess on CPU to avoid staging all samples in VRAM."""
         messages = [
             {
                 "role": "user",
@@ -124,24 +125,29 @@ class SmolVLMBackend:
         inputs = self.processor(
             text=prompt, images=[sample.image], return_tensors="pt"
         )
+        return dict(inputs)
+
+    def to_device(self, prepared: Dict[str, Any]) -> Dict[str, Any]:
+        """Move a single preprocessed sample onto ``self.device``."""
         model_dtype = getattr(self.model, "dtype", None)
-        prepared: Dict[str, Any] = {}
-        for k, v in inputs.items():
+        moved: Dict[str, Any] = {}
+        for k, v in prepared.items():
             if isinstance(v, torch.Tensor):
                 if v.is_floating_point() and model_dtype is not None:
-                    prepared[k] = v.to(device=self.device, dtype=model_dtype)
+                    moved[k] = v.to(device=self.device, dtype=model_dtype)
                 else:
-                    prepared[k] = v.to(device=self.device)
+                    moved[k] = v.to(device=self.device)
             else:
-                prepared[k] = v
-        return prepared
+                moved[k] = v
+        return moved
 
     @torch.inference_mode()
     def generate_baseline(
         self, prepared: Dict[str, Any], max_new_tokens: int
     ) -> str:
-        out_ids = self.model.generate(**prepared, max_new_tokens=max_new_tokens)
-        prompt_len = prepared["input_ids"].shape[1]
+        batch = self.to_device(prepared)
+        out_ids = self.model.generate(**batch, max_new_tokens=max_new_tokens)
+        prompt_len = batch["input_ids"].shape[1]
         return self.processor.batch_decode(
             out_ids[:, prompt_len:], skip_special_tokens=True
         )[0].strip()
@@ -155,7 +161,8 @@ class SmolVLMBackend:
     def generate_with_wrapper(
         self, wrapper: QTSMSmolVLMWrapper, prepared: Dict[str, Any], max_new_tokens: int
     ) -> str:
-        out_ids = wrapper.generate(**prepared, max_new_tokens=max_new_tokens)
+        batch = self.to_device(prepared)
+        out_ids = wrapper.generate(**batch, max_new_tokens=max_new_tokens)
         return self.processor.batch_decode(out_ids, skip_special_tokens=True)[0].strip()
 
 
@@ -294,12 +301,13 @@ def run_benchmark_suite(
             continue
 
         prepared_samples = [backend.prepare_inputs(s) for s in samples]
-        first_prepared = prepared_samples[0]
+        to_dev = getattr(backend, "to_device", lambda x: x)
+        first_on_device = to_dev(prepared_samples[0])
 
         # 1. Always evaluate unpruned baseline (rho = 0.0) once per dataset.
         base_stats: LatencyMemoryStats = measure_ttft_and_vram(
             generate_fn=lambda: backend.generate_baseline(
-                first_prepared, max_new_tokens=1
+                first_on_device, max_new_tokens=1
             ),
             device=backend.device,
             warmup_runs=warmup_runs,
@@ -351,7 +359,7 @@ def run_benchmark_suite(
 
                 stats = measure_ttft_and_vram(
                     generate_fn=lambda w=wrapper: backend.generate_with_wrapper(
-                        w, first_prepared, max_new_tokens=1
+                        w, first_on_device, max_new_tokens=1
                     ),
                     device=backend.device,
                     get_telemetry_fn=lambda w=wrapper: w.last_telemetry,
@@ -397,6 +405,8 @@ def run_benchmark_suite(
                         extra_metrics=extra,
                     )
                 )
+
+        del first_on_device
 
     if output_dir is not None:
         export_results(records, output_dir)
