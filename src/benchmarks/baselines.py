@@ -59,10 +59,12 @@ class RandomTokenPruner(nn.Module):
         text_tokens: torch.Tensor,
         text_mask: Optional[torch.Tensor] = None,
         spatial_shape: Optional[Tuple[int, int]] = None,
+        tile_shape: Optional[Tuple[int, int]] = None,
         pruning_ratio: Optional[float] = None,
         return_concat: bool = False,
+        precomputed_saliency: Optional[torch.Tensor] = None,
     ) -> PruningResult:
-        del text_mask, spatial_shape
+        del text_mask, spatial_shape, tile_shape, precomputed_saliency
         bsz, num_vis, hidden_dim = visual_tokens.shape
         k = self.compute_keep_count(num_vis, pruning_ratio=pruning_ratio)
 
@@ -116,6 +118,7 @@ class VisualOnlyTokenPruner(QueryGuidedTokenPruner):
         text_tokens: torch.Tensor,
         text_mask: Optional[torch.Tensor] = None,
         spatial_shape: Optional[Tuple[int, int]] = None,
+        tile_shape: Optional[Tuple[int, int]] = None,
     ) -> torch.Tensor:
         del text_tokens, text_mask
         if visual_tokens.ndim != 3:
@@ -124,7 +127,9 @@ class VisualOnlyTokenPruner(QueryGuidedTokenPruner):
             )
         saliency = torch.linalg.vector_norm(visual_tokens.float(), ord=2, dim=-1)
         if self.use_spatial_smoothing and self.spatial_alpha < 1.0:
-            saliency = self._apply_spatial_smoothing(saliency, spatial_shape)
+            saliency = self._apply_spatial_smoothing(
+                saliency, spatial_shape=spatial_shape, tile_shape=tile_shape
+            )
         return saliency
 
 
