@@ -1,0 +1,27 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Reference papers & large archives (kept locally, not pushed to GitHub)
+Papers/
+*.pdf
+*.zip
+
+# Model weights, datasets & experiment outputs
+checkpoints/
+outputs/
+results/
+.cache/
+*.safetensors
+*.bin
+*.pt
+
+# Jupyter & OS files
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

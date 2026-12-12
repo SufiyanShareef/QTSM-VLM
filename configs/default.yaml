@@ -1,0 +1,37 @@
+# QTSM-VLM Default Configuration
+
+pruner:
+  # Pruning ratio rho in [0, 1): fraction of visual tokens removed.
+  # Target kept tokens: k = floor((1 - rho) * N_v)
+  pruning_ratio: 0.50
+
+  # Scoring mode:
+  #   - "attention": Softmax((X_v W_Q)(X_t W_K)^T / sqrt(d_k)) * 1_{N_t}
+  #   - "cosine":    Pooled query cosine similarity with visual tokens
+  scoring_mode: "attention"
+
+  # Projection mode:
+  #   - true  -> Training-free identity projections (zero trainable overhead)
+  #   - false -> Lightweight learned linear projections W_Q, W_K in R^{d x d_k}
+  training_free: true
+  proj_dim: null  # Defaults to input hidden_dim d when null
+
+  # 8-connected 2D spatial context regularization:
+  #   S_hat_j = alpha * S_j + (1 - alpha) * mean_{m in N(j)} S_m
+  use_spatial_smoothing: true
+  spatial_alpha: 0.85
+
+  # Preserve original spatial order of selected visual tokens after top-k
+  preserve_order: true
+
+models:
+  targets:
+    - "HuggingFaceTB/SmolVLM-500M-Instruct"
+    - "vikhyatk/moondream2"
+  baseline:
+    - "llava-hf/llava-1.5-7b-hf"
+
+benchmarks:
+  pruning_ratios: [0.0, 0.50, 0.70, 0.85]
+  datasets: ["TextVQA", "GQA", "POPE"]
+  max_new_tokens_ttft: 1
