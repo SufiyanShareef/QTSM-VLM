@@ -133,7 +133,7 @@ class VisualOnlyTokenPruner(QueryGuidedTokenPruner):
         return saliency
 
 
-PrunerMethod = Literal["qtsm", "random", "visual_only"]
+PrunerMethod = Literal["qtsm", "qtsm_calibrated", "random", "visual_only"]
 
 
 def build_pruner(

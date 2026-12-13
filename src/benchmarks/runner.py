@@ -13,6 +13,7 @@ import torch
 
 from src.models import QTSMMoondream2Wrapper, QTSMSmolVLMWrapper
 from src.models.smolvlm_wrapper import _unpack_image_features
+from src.pruner import clone_pruner_with_ratio
 from .baselines import PrunerMethod, build_pruner
 from .datasets import (
     VQASample,
@@ -184,10 +185,16 @@ class SmolVLMBackend:
 
     @torch.inference_mode()
     def generate_baseline(
-        self, prepared: Dict[str, Any], max_new_tokens: int
+        self,
+        prepared: Dict[str, Any],
+        max_new_tokens: int,
+        min_new_tokens: Optional[int] = None,
     ) -> str:
         batch = self.to_device(prepared)
-        out_ids = self.model.generate(**batch, max_new_tokens=max_new_tokens)
+        gen_kwargs: Dict[str, Any] = {"max_new_tokens": max_new_tokens}
+        if min_new_tokens is not None:
+            gen_kwargs["min_new_tokens"] = min_new_tokens
+        out_ids = self.model.generate(**batch, **gen_kwargs)
         prompt_len = batch["input_ids"].shape[1]
         return self.processor.batch_decode(
             out_ids[:, prompt_len:], skip_special_tokens=True
@@ -200,13 +207,20 @@ class SmolVLMBackend:
 
     @torch.inference_mode()
     def generate_with_wrapper(
-        self, wrapper: QTSMSmolVLMWrapper, prepared: Dict[str, Any], max_new_tokens: int
+        self,
+        wrapper: QTSMSmolVLMWrapper,
+        prepared: Dict[str, Any],
+        max_new_tokens: int,
+        min_new_tokens: Optional[int] = None,
     ) -> str:
         batch = self.to_device(prepared)
+        gen_kwargs: Dict[str, Any] = {"max_new_tokens": max_new_tokens}
+        if min_new_tokens is not None:
+            gen_kwargs["min_new_tokens"] = min_new_tokens
         out_ids = wrapper.generate(
             **batch,
             query_text=prepared.get("_query_text"),
-            max_new_tokens=max_new_tokens,
+            **gen_kwargs,
         )
         return self.processor.batch_decode(out_ids, skip_special_tokens=True)[0].strip()
 
@@ -257,8 +271,12 @@ class Moondream2Backend:
 
     @torch.inference_mode()
     def generate_baseline(
-        self, prepared: Dict[str, Any], max_new_tokens: int
+        self,
+        prepared: Dict[str, Any],
+        max_new_tokens: int,
+        min_new_tokens: Optional[int] = None,
     ) -> str:
+        del min_new_tokens
         if hasattr(self.model, "answer_question"):
             enc = self.model.encode_image(prepared["image"])
             return str(
@@ -283,7 +301,9 @@ class Moondream2Backend:
         wrapper: QTSMMoondream2Wrapper,
         prepared: Dict[str, Any],
         max_new_tokens: int,
+        min_new_tokens: Optional[int] = None,
     ) -> str:
+        del min_new_tokens
         out = wrapper.generate(
             image=prepared["image"],
             prompt=prepared["prompt"],
@@ -338,6 +358,7 @@ def run_benchmark_suite(
     measure_runs: int = 10,
     max_new_tokens_eval: int = 16,
     e2e_new_tokens: int = 32,
+    calibrated_pruner: Optional[Any] = None,
     output_dir: Optional[str | Path] = None,
 ) -> List[BenchmarkRecord]:
     """Run baseline + QTSM + ablation benchmarks across ratios and datasets."""
@@ -364,8 +385,10 @@ def run_benchmark_suite(
             warmup_runs=warmup_runs,
             measure_runs=measure_runs,
             decoder_prefill_fn=base_dec_fn,
-            e2e_fn=lambda: backend.generate_baseline(
-                first_on_device, max_new_tokens=e2e_new_tokens
+            e2e_fn=lambda: backend.generate_baseline(  # type: ignore[call-arg]
+                first_on_device,
+                max_new_tokens=e2e_new_tokens,
+                min_new_tokens=e2e_new_tokens,
             ),
         )
         del base_dec_fn
@@ -407,15 +430,22 @@ def run_benchmark_suite(
             if rho <= 0.0:
                 continue
             for method in methods:
-                pruner = build_pruner(
-                    method=method,
-                    pruning_ratio=rho,
-                    training_free=True,
-                    scoring_mode=scoring_mode,  # type: ignore[arg-type]
-                    use_spatial_smoothing=use_spatial_smoothing,
-                    spatial_alpha=spatial_alpha,
-                    norm_weight=norm_weight,
-                )
+                if method == "qtsm_calibrated":
+                    if calibrated_pruner is None:
+                        raise ValueError(
+                            "calibrated_pruner must be provided when method='qtsm_calibrated'"
+                        )
+                    pruner = clone_pruner_with_ratio(calibrated_pruner, rho)
+                else:
+                    pruner = build_pruner(
+                        method=method,
+                        pruning_ratio=rho,
+                        training_free=True,
+                        scoring_mode=scoring_mode,  # type: ignore[arg-type]
+                        use_spatial_smoothing=use_spatial_smoothing,
+                        spatial_alpha=spatial_alpha,
+                        norm_weight=norm_weight,
+                    )
                 wrapper = backend.make_wrapper(pruner)
                 if hasattr(wrapper, "sync_for_timing"):
                     wrapper.sync_for_timing = True
@@ -430,8 +460,11 @@ def run_benchmark_suite(
                     warmup_runs=warmup_runs,
                     measure_runs=measure_runs,
                     decoder_prefill_fn=w_dec_fn,
-                    e2e_fn=lambda w=wrapper: backend.generate_with_wrapper(
-                        w, first_on_device, max_new_tokens=e2e_new_tokens
+                    e2e_fn=lambda w=wrapper: backend.generate_with_wrapper(  # type: ignore[call-arg]
+                        w,
+                        first_on_device,
+                        max_new_tokens=e2e_new_tokens,
+                        min_new_tokens=e2e_new_tokens,
                     ),
                 )
                 del w_dec_fn

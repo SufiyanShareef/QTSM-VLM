@@ -53,18 +53,25 @@ class _MockVLMBackend:
         }
 
     def generate_baseline(
-        self, prepared: Dict[str, Any], max_new_tokens: int
+        self,
+        prepared: Dict[str, Any],
+        max_new_tokens: int,
+        min_new_tokens: int | None = None,
     ) -> str:
-        del max_new_tokens
+        del max_new_tokens, min_new_tokens
         return prepared["sample"].answers[0]
 
     def make_wrapper(self, pruner: Any) -> _MockWrapper:
         return _MockWrapper(pruner)
 
     def generate_with_wrapper(
-        self, wrapper: _MockWrapper, prepared: Dict[str, Any], max_new_tokens: int
+        self,
+        wrapper: _MockWrapper,
+        prepared: Dict[str, Any],
+        max_new_tokens: int,
+        min_new_tokens: int | None = None,
     ) -> str:
-        del max_new_tokens
+        del max_new_tokens, min_new_tokens
         res = wrapper.pruner(prepared["visual_tokens"], prepared["text_tokens"])
         wrapper.last_telemetry = PruningTelemetry(
             num_visual_tokens_before=64,
@@ -184,6 +191,62 @@ class TestBenchmarks(unittest.TestCase):
         self.assertGreater(stats.ttft_mean_ms, 0.0)
         self.assertGreater(stats.decoder_prefill_ms, 0.0)
         self.assertGreater(stats.e2e_mean_ms, 0.0)
+
+    def test_calibration_and_calibrated_benchmark_integration(self) -> None:
+        from src.pruner import (
+            CalibrationExample,
+            calibrate_qtsm_pruner,
+            load_calibrated_pruner,
+            save_calibrated_pruner,
+        )
+
+        # Synthetic teacher distribution peaking strongly at visual patch 9
+        examples = []
+        for _ in range(4):
+            x_v = torch.randn(1, 64, 32)
+            x_t = torch.randn(1, 4, 32)
+            x_v[0, 9, :4] = 3.0
+            x_t[0, :, :4] = 3.0
+            teacher = torch.full((1, 64), 1e-4)
+            teacher[0, 9] = 1.0
+            teacher = teacher / teacher.sum()
+            examples.append(CalibrationExample(x_v, x_t, teacher))
+
+        cal_pruner = calibrate_qtsm_pruner(
+            examples=examples,
+            hidden_dim=32,
+            proj_dim=16,
+            pruning_ratio=0.70,
+            tile_shape=(8, 8),
+            epochs=15,
+            lr=1e-2,
+            device=torch.device("cpu"),
+        )
+        self.assertFalse(cal_pruner.training_free)
+        self.assertGreater(sum(p.numel() for p in cal_pruner.parameters()), 0)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ckpt = Path(tmp_dir) / "cal.pt"
+            save_calibrated_pruner(cal_pruner, ckpt)
+            loaded_pruner = load_calibrated_pruner(ckpt, device=torch.device("cpu"))
+
+            backend = _MockVLMBackend()
+            backend.device = torch.device("cpu")
+            datasets_map = {
+                "textvqa": [VQASample("1", "textvqa", None, "q1", ["open"])],
+            }
+            records = run_benchmark_suite(
+                backend=backend,
+                datasets_map=datasets_map,
+                pruning_ratios=(0.0, 0.70),
+                methods=("qtsm", "qtsm_calibrated"),
+                calibrated_pruner=loaded_pruner,
+                warmup_runs=1,
+                measure_runs=2,
+            )
+            # 1 baseline + 2 methods at 0.70 = 3
+            self.assertEqual(len(records), 3)
+            self.assertEqual(records[2].method, "qtsm_calibrated")
 
 
 if __name__ == "__main__":

@@ -203,13 +203,24 @@ def load_benchmark_samples(
     max_samples: Optional[int] = 100,
     streaming: bool = True,
     hf_token: Optional[Any] = False,
+    split: Optional[str] = None,
 ) -> List[VQASample]:
     """Load a subset of TextVQA, GQA, or POPE from Hugging Face Datasets."""
     name = dataset_name.strip().lower()
     if name == "textvqa":
-        return _load_textvqa(max_samples=max_samples, streaming=streaming, token=hf_token)
+        return _load_textvqa(
+            max_samples=max_samples,
+            streaming=streaming,
+            token=hf_token,
+            split=split or "validation",
+        )
     if name == "pope":
-        return _load_pope(max_samples=max_samples, streaming=streaming, token=hf_token)
+        return _load_pope(
+            max_samples=max_samples,
+            streaming=streaming,
+            token=hf_token,
+            split=split or "test",
+        )
     if name == "gqa":
         return _load_gqa(max_samples=max_samples, streaming=streaming, token=hf_token)
     raise ValueError(
@@ -224,13 +235,16 @@ def _iter_rows(ds: Iterable[Dict[str, Any]], max_samples: Optional[int]) -> Iter
 
 
 def _load_textvqa(
-    max_samples: Optional[int], streaming: bool, token: Any
+    max_samples: Optional[int],
+    streaming: bool,
+    token: Any,
+    split: str = "validation",
 ) -> List[VQASample]:
     from datasets import load_dataset
 
     ds = load_dataset(
         "lmms-lab/textvqa",
-        split="validation",
+        split=split,
         streaming=streaming,
         token=token,
     )
@@ -251,21 +265,24 @@ def _load_textvqa(
 
 
 def _load_pope(
-    max_samples: Optional[int], streaming: bool, token: Any
+    max_samples: Optional[int],
+    streaming: bool,
+    token: Any,
+    split: str = "test",
 ) -> List[VQASample]:
     from datasets import load_dataset
 
     try:
         ds = load_dataset(
             "lmms-lab/POPE",
-            split="test",
+            split=split,
             streaming=streaming,
             token=token,
         )
     except Exception:
         ds = load_dataset(
             "lmms-lab-encoder/POPE",
-            split="test",
+            split=split,
             streaming=streaming,
             token=token,
         )
