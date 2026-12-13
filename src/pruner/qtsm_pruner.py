@@ -54,11 +54,12 @@ class QueryGuidedTokenPruner(nn.Module):
         pruning_ratio: float = 0.5,
         proj_dim: Optional[int] = None,
         training_free: bool = True,
-        scoring_mode: Literal["attention", "cosine"] = "attention",
+        scoring_mode: Literal["attention", "cosine", "norm_guided"] = "attention",
         use_spatial_smoothing: bool = True,
         spatial_alpha: float = 0.85,
         preserve_order: bool = True,
         tile_shape: Optional[Tuple[int, int]] = None,
+        norm_weight: float = 0.5,
     ) -> None:
         """Initialize QueryGuidedTokenPruner.
 
@@ -72,14 +73,19 @@ class QueryGuidedTokenPruner(nn.Module):
             training_free: If True, uses identity projections with zero
                 trainable parameters.
             scoring_mode: ``"attention"`` for scaled dot-product softmax summed
-                over text tokens, or ``"cosine"`` for pooled query cosine
-                similarity.
+                over text tokens, ``"cosine"`` for pooled query cosine
+                similarity, or ``"norm_guided"`` for norm-preserving visual
+                energy fused with max-pooled question-token cosine alignment.
             use_spatial_smoothing: If True, applies 8-connected 2D spatial
                 context smoothing over saliency scores.
             spatial_alpha: Weight ``alpha`` in [0, 1] balancing raw saliency
                 against 8-connected neighbor mean.
             preserve_order: If True, sorts top-k indices ascending to preserve
                 original raster/positional ordering of kept visual tokens.
+            tile_shape: Optional per-tile (H_t, W_t) grid for multi-tile VLMs.
+            norm_weight: Weight ``gamma`` in [0, 1] balancing normalized visual
+                token L2-norm against cross-modal query alignment when
+                ``scoring_mode="norm_guided"``.
         """
         super().__init__()
 
@@ -91,9 +97,14 @@ class QueryGuidedTokenPruner(nn.Module):
             raise ValueError(
                 f"spatial_alpha must be in [0, 1], got {spatial_alpha}"
             )
-        if scoring_mode not in ("attention", "cosine"):
+        if not (0.0 <= norm_weight <= 1.0):
             raise ValueError(
-                f"scoring_mode must be 'attention' or 'cosine', got {scoring_mode!r}"
+                f"norm_weight must be in [0, 1], got {norm_weight}"
+            )
+        if scoring_mode not in ("attention", "cosine", "norm_guided"):
+            raise ValueError(
+                "scoring_mode must be 'attention', 'cosine', or 'norm_guided', "
+                f"got {scoring_mode!r}"
             )
         if not training_free and hidden_dim is None:
             raise ValueError(
@@ -108,6 +119,7 @@ class QueryGuidedTokenPruner(nn.Module):
         self.spatial_alpha = float(spatial_alpha)
         self.preserve_order = bool(preserve_order)
         self.tile_shape = tile_shape
+        self.norm_weight = float(norm_weight)
 
         if self.training_free:
             self.proj_dim = hidden_dim
@@ -188,7 +200,7 @@ class QueryGuidedTokenPruner(nn.Module):
                 mask = text_mask.to(dtype=attn_weights.dtype, device=attn_weights.device)
                 attn_weights = attn_weights * mask.unsqueeze(1)
             saliency = attn_weights.sum(dim=2)  # (B, N_v)
-        else:
+        elif self.scoring_mode == "cosine":
             # Pooled query cosine similarity variant.
             if text_mask is not None:
                 mask = text_mask.to(dtype=k_txt.dtype, device=k_txt.device).unsqueeze(-1)
@@ -200,6 +212,34 @@ class QueryGuidedTokenPruner(nn.Module):
             vis_norm = F.normalize(q_vis, p=2, dim=-1)
             txt_norm = F.normalize(pooled_txt, p=2, dim=-1)
             saliency = torch.bmm(vis_norm, txt_norm.transpose(1, 2)).squeeze(-1)  # (B, N_v)
+        else:
+            # Norm-guided query saliency: preserves visual foreground L2-norm
+            # while breaking ties via max-over-question-tokens cosine relevance.
+            vis_norm = F.normalize(q_vis.float(), p=2, dim=-1)
+            txt_norm = F.normalize(k_txt.float(), p=2, dim=-1)
+            sim_matrix = torch.bmm(vis_norm, txt_norm.transpose(1, 2))  # (B, N_v, N_t)
+            if text_mask is not None:
+                valid = text_mask.to(dtype=torch.bool, device=sim_matrix.device)
+                sim_matrix = sim_matrix.masked_fill(~valid.unsqueeze(1), -1e4)
+                has_valid = valid.any(dim=1, keepdim=True)
+                query_score = sim_matrix.max(dim=-1).values
+                query_score = torch.where(has_valid, query_score, torch.zeros_like(query_score))
+            else:
+                query_score = sim_matrix.max(dim=-1).values  # (B, N_v)
+
+            vis_energy = torch.linalg.vector_norm(visual_tokens.float(), ord=2, dim=-1)
+            q_min = query_score.amin(dim=-1, keepdim=True)
+            q_span = (query_score.amax(dim=-1, keepdim=True) - q_min).clamp(min=1e-6)
+            query_scaled = (query_score - q_min) / q_span
+
+            e_min = vis_energy.amin(dim=-1, keepdim=True)
+            e_span = (vis_energy.amax(dim=-1, keepdim=True) - e_min).clamp(min=1e-6)
+            energy_scaled = (vis_energy - e_min) / e_span
+
+            saliency = (
+                (1.0 - self.norm_weight) * query_scaled
+                + self.norm_weight * energy_scaled
+            ).to(dtype=visual_tokens.dtype)
 
         if self.use_spatial_smoothing and self.spatial_alpha < 1.0:
             saliency = self._apply_spatial_smoothing(

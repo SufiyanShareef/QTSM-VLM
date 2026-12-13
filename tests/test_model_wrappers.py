@@ -464,6 +464,37 @@ class TestModelWrappers(unittest.TestCase):
         # Excluded special template IDs [10, 11] should leave only 4 question tokens
         self.assertEqual(wrapper.last_telemetry.num_text_tokens, 4)
 
+    def test_smolvlm_query_text_override(self) -> None:
+        model = _DummySmolVLMForConditionalGeneration(hidden_dim=64)
+
+        class _QueryMockTok:
+            all_special_ids = [0, 1, 99]
+
+            def __call__(
+                self, text: str, add_special_tokens: bool = False, return_tensors: str = "pt"
+            ) -> Dict[str, torch.Tensor]:
+                del add_special_tokens, return_tensors
+                n = len(text.split())
+                return {"input_ids": torch.arange(30, 30 + n, dtype=torch.long).unsqueeze(0)}
+
+        input_ids = torch.tensor([[10] + [99] * 64 + [11, 21, 22, 23, 24, 25, 26]])
+        attention_mask = torch.ones_like(input_ids)
+        pixel_values = torch.randn(1, 64, 16)
+
+        pruner = QueryGuidedTokenPruner(
+            pruning_ratio=0.5, scoring_mode="norm_guided", training_free=True
+        )
+        wrapper = QTSMSmolVLMWrapper(model, pruner, processor=_QueryMockTok())
+        out = wrapper.generate(
+            input_ids=input_ids,
+            pixel_values=pixel_values,
+            attention_mask=attention_mask,
+            query_text="Read the sign",
+            max_new_tokens=2,
+        )
+        self.assertEqual(out.shape, (1, 2))
+        self.assertEqual(wrapper.last_telemetry.num_text_tokens, 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -177,8 +177,13 @@ class TestBenchmarks(unittest.TestCase):
             device=torch.device("cpu"),
             warmup_runs=1,
             measure_runs=3,
+            decoder_prefill_fn=lambda: torch.randn(4, 4).sum(),
+            e2e_fn=lambda: torch.randn(16, 16).sum(),
+            e2e_runs=2,
         )
         self.assertGreater(stats.ttft_mean_ms, 0.0)
+        self.assertGreater(stats.decoder_prefill_ms, 0.0)
+        self.assertGreater(stats.e2e_mean_ms, 0.0)
 
 
 if __name__ == "__main__":

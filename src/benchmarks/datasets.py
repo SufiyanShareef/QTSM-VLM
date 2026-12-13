@@ -19,6 +19,7 @@ class VQASample:
     question: str
     answers: List[str]
     category: str = ""
+    raw_question: str = ""
 
 
 _ARTICLES = {"a", "an", "the"}
@@ -243,6 +244,7 @@ def _load_textvqa(
                 image=row["image"].convert("RGB"),
                 question=f"{row['question']} Answer concisely with a word or short phrase.",
                 answers=list(answers),
+                raw_question=str(row["question"]),
             )
         )
     return samples
@@ -277,6 +279,7 @@ def _load_pope(
                 question=f"{row['question']} Answer with yes or no.",
                 answers=[str(row["answer"])],
                 category=str(row.get("category", "")),
+                raw_question=str(row["question"]),
             )
         )
     return samples
@@ -325,6 +328,7 @@ def _load_gqa(
                 image=image_map[img_id],
                 question=f"{row['question']} Answer with a single word or short phrase.",
                 answers=[str(row["answer"])],
+                raw_question=str(row["question"]),
             )
         )
     return samples

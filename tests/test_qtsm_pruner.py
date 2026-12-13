@@ -246,6 +246,27 @@ class TestQueryGuidedTokenPruner(unittest.TestCase):
         out = pruner(x_v, x_t, precomputed_saliency=saliency)
         self.assertEqual(out.pruned_visual_tokens.shape, (1, 416, 64))
 
+    def test_norm_guided_scoring_preserves_foreground_and_query_match(self) -> None:
+        # 16 visual tokens:
+        #   - tokens 0..13: low-norm background (norm ~0.01)
+        #   - token 14: high-norm foreground orthogonal to query
+        #   - token 15: high-norm foreground aligned with query
+        x_v = torch.full((1, 16, 32), 0.001)
+        x_v[0, 14, 1] = 10.0
+        x_v[0, 15, 0] = 10.0
+        x_t = torch.zeros(1, 3, 32)
+        x_t[0, 1, 0] = 5.0  # Query keyword on dim 0
+
+        pruner = QueryGuidedTokenPruner(
+            pruning_ratio=0.90,  # Keeps 1 token out of 16
+            training_free=True,
+            scoring_mode="norm_guided",
+            norm_weight=0.50,
+            use_spatial_smoothing=False,
+        )
+        out = pruner(x_v, x_t)
+        self.assertEqual(out.kept_indices[0].tolist(), [15])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

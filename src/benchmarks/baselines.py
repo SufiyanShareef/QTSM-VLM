@@ -141,11 +141,12 @@ def build_pruner(
     pruning_ratio: float = 0.5,
     hidden_dim: Optional[int] = None,
     training_free: bool = True,
-    scoring_mode: Literal["attention", "cosine"] = "attention",
+    scoring_mode: Literal["attention", "cosine", "norm_guided"] = "norm_guided",
     use_spatial_smoothing: bool = True,
     spatial_alpha: float = 0.85,
     preserve_order: bool = True,
     seed: Optional[int] = 42,
+    norm_weight: float = 0.5,
 ) -> nn.Module:
     """Instantiate a pruner for QTSM-VLM or its ablation baselines."""
     if method == "qtsm":
@@ -157,6 +158,7 @@ def build_pruner(
             use_spatial_smoothing=use_spatial_smoothing,
             spatial_alpha=spatial_alpha,
             preserve_order=preserve_order,
+            norm_weight=norm_weight,
         )
     if method == "random":
         return RandomTokenPruner(

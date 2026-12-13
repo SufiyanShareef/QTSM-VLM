@@ -72,8 +72,9 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
         pruner: QueryGuidedTokenPruner,
         processor: Optional[Any] = None,
         exclude_query_token_ids: Optional[Sequence[int]] = None,
-        use_llm_layer0: bool = True,
+        use_llm_layer0: bool = False,
         tile_shape: Optional[Tuple[int, int]] = None,
+        sync_for_timing: bool = False,
     ) -> None:
         super().__init__(model=model, pruner=pruner, processor=processor)
         self.core = getattr(model, "model", model)
@@ -83,6 +84,7 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
         )
         self.use_llm_layer0 = bool(use_llm_layer0)
         self.tile_shape = tile_shape if tile_shape is not None else self._resolve_tile_shape()
+        self.sync_for_timing = bool(sync_for_timing)
 
         # State used by forward hooks during model.generate()
         self._captured_input_ids: Optional[torch.Tensor] = None
@@ -255,6 +257,18 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
             tile_shape=tile_shape,
         )
 
+    def _embed_query_text(
+        self, query_text: Optional[str], device: torch.device
+    ) -> Optional[torch.Tensor]:
+        if not query_text or self.processor is None:
+            return None
+        tok = getattr(self.processor, "tokenizer", self.processor)
+        encoded = tok(query_text, add_special_tokens=False, return_tensors="pt")
+        q_ids = encoded["input_ids"]
+        if q_ids.numel() == 0:
+            return None
+        return self._get_text_embeddings(q_ids.to(device=device))
+
     def _prune_merged_sequence(
         self,
         input_ids: torch.Tensor,
@@ -262,6 +276,7 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
         attention_mask: Optional[torch.Tensor] = None,
         spatial_shape: Optional[Tuple[int, int]] = None,
         pruning_ratio: Optional[float] = None,
+        query_embeds: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Prune visual token positions inside merged multimodal embeddings.
 
@@ -289,7 +304,8 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
         k_total = 0
         n_t_total = 0
 
-        _sync_if_cuda(device)
+        if self.sync_for_timing:
+            _sync_if_cuda(device)
         t0 = time.perf_counter()
 
         for b in range(bsz):
@@ -302,11 +318,14 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
                 per_sample_masks.append(attention_mask[b])
                 continue
 
-            query_mask_b = self._build_query_mask(
-                input_ids[b], attention_mask[b], vis_mask_b
-            )
             x_v = merged_embeds[b, vis_positions].unsqueeze(0)  # (1, N_v, d)
-            x_t = merged_embeds[b, query_mask_b].unsqueeze(0)   # (1, N_t, d)
+            if query_embeds is not None:
+                x_t = query_embeds[b : b + 1] if query_embeds.shape[0] > 1 else query_embeds[:1]
+            else:
+                query_mask_b = self._build_query_mask(
+                    input_ids[b], attention_mask[b], vis_mask_b
+                )
+                x_t = merged_embeds[b, query_mask_b].unsqueeze(0)   # (1, N_t, d)
 
             # Ensure pruner dtype/device matches embeddings if pruner has weights
             self._sync_pruner_to(x_v)
@@ -348,7 +367,8 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
             k_total = int(kept_vis.numel())
             n_t_total = int(x_t.shape[1])
 
-        _sync_if_cuda(device)
+        if self.sync_for_timing:
+            _sync_if_cuda(device)
         pruner_ms = (time.perf_counter() - t0) * 1000.0
 
         lengths = [t.shape[0] for t in per_sample_embeds]
@@ -406,9 +426,11 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
         attention_mask: Optional[torch.Tensor] = None,
         spatial_shape: Optional[Tuple[int, int]] = None,
         pruning_ratio: Optional[float] = None,
+        query_text: Optional[str] = None,
     ) -> Dict[str, torch.Tensor]:
         """Run vision_model + connector, prune visual tokens, and return aligned decoder inputs."""
         text_embeds = self._get_text_embeddings(input_ids)
+        query_embeds = self._embed_query_text(query_text, input_ids.device)
 
         if pixel_values is not None:
             image_features = self._extract_visual_features(
@@ -430,6 +452,7 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
                 attention_mask=attention_mask,
                 spatial_shape=spatial_shape,
                 pruning_ratio=pruning_ratio,
+                query_embeds=query_embeds,
             )
         )
 
@@ -449,6 +472,7 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
         attention_mask: Optional[torch.Tensor] = None,
         spatial_shape: Optional[Tuple[int, int]] = None,
         pruning_ratio: Optional[float] = None,
+        query_text: Optional[str] = None,
         **generate_kwargs: Any,
     ) -> Any:
         """Prune visual tokens before prefill and run ``model.generate``."""
@@ -463,6 +487,7 @@ class QTSMSmolVLMWrapper(BaseQTSMWrapper):
                 attention_mask=attention_mask,
                 spatial_shape=spatial_shape,
                 pruning_ratio=pruning_ratio,
+                query_text=query_text,
             )
             # GenerationMixin computes cache_position/position_ids from inputs_embeds
             # and attention_mask; passing inputs_embeds skips re-running vision_model.

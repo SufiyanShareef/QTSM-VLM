@@ -7,11 +7,12 @@ import csv
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol, Sequence
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
 
 import torch
 
 from src.models import QTSMMoondream2Wrapper, QTSMSmolVLMWrapper
+from src.models.smolvlm_wrapper import _unpack_image_features
 from .baselines import PrunerMethod, build_pruner
 from .datasets import (
     VQASample,
@@ -45,6 +46,10 @@ class BenchmarkRecord:
     tokens_after: int
     token_reduction_pct: float
     extra_metrics: Dict[str, float]
+    decoder_prefill_ms: float = 0.0
+    decoder_speedup: float = 1.0
+    e2e_mean_ms: float = 0.0
+    e2e_speedup: float = 1.0
 
 
 class VLMBackend(Protocol):
@@ -125,13 +130,17 @@ class SmolVLMBackend:
         inputs = self.processor(
             text=prompt, images=[sample.image], return_tensors="pt"
         )
-        return dict(inputs)
+        prepared: Dict[str, Any] = dict(inputs)
+        prepared["_query_text"] = sample.raw_question or sample.question
+        return prepared
 
     def to_device(self, prepared: Dict[str, Any]) -> Dict[str, Any]:
-        """Move a single preprocessed sample onto ``self.device``."""
+        """Move tensor inputs of a single sample onto ``self.device``."""
         model_dtype = getattr(self.model, "dtype", None)
         moved: Dict[str, Any] = {}
         for k, v in prepared.items():
+            if k.startswith("_"):
+                continue
             if isinstance(v, torch.Tensor):
                 if v.is_floating_point() and model_dtype is not None:
                     moved[k] = v.to(device=self.device, dtype=model_dtype)
@@ -140,6 +149,38 @@ class SmolVLMBackend:
             else:
                 moved[k] = v
         return moved
+
+    @torch.inference_mode()
+    def make_decoder_prefill_fn(
+        self, prepared: Dict[str, Any], wrapper: Optional[QTSMSmolVLMWrapper] = None
+    ) -> Optional[Callable[[], Any]]:
+        """Build a zero-arg callable isolating LLM decoder prefill latency."""
+        core = getattr(self.model, "model", None)
+        if core is None or not hasattr(core, "text_model"):
+            return None
+        batch = self.to_device(prepared)
+        if wrapper is not None:
+            pruned = wrapper.prepare_pruned_inputs(
+                **batch, query_text=prepared.get("_query_text")
+            )
+            emb = pruned["inputs_embeds"]
+            msk = pruned["attention_mask"]
+        else:
+            txt_emb = core.text_model.get_input_embeddings()(batch["input_ids"])
+            img_out = core.get_image_features(
+                pixel_values=batch["pixel_values"],
+                pixel_attention_mask=batch.get("pixel_attention_mask"),
+            )
+            img_feats = _unpack_image_features(img_out)
+            emb = core.inputs_merger(
+                input_ids=batch["input_ids"],
+                inputs_embeds=txt_emb,
+                image_hidden_states=img_feats,
+            )
+            msk = batch["attention_mask"]
+        return lambda: core.text_model(
+            inputs_embeds=emb, attention_mask=msk, use_cache=False
+        )
 
     @torch.inference_mode()
     def generate_baseline(
@@ -162,7 +203,11 @@ class SmolVLMBackend:
         self, wrapper: QTSMSmolVLMWrapper, prepared: Dict[str, Any], max_new_tokens: int
     ) -> str:
         batch = self.to_device(prepared)
-        out_ids = wrapper.generate(**batch, max_new_tokens=max_new_tokens)
+        out_ids = wrapper.generate(
+            **batch,
+            query_text=prepared.get("_query_text"),
+            max_new_tokens=max_new_tokens,
+        )
         return self.processor.batch_decode(out_ids, skip_special_tokens=True)[0].strip()
 
 
@@ -285,12 +330,14 @@ def run_benchmark_suite(
     datasets_map: Dict[str, List[VQASample]],
     pruning_ratios: Sequence[float] = (0.0, 0.50, 0.70, 0.85),
     methods: Sequence[PrunerMethod] = ("qtsm", "random", "visual_only"),
-    scoring_mode: str = "attention",
+    scoring_mode: str = "norm_guided",
+    norm_weight: float = 0.5,
     use_spatial_smoothing: bool = True,
     spatial_alpha: float = 0.85,
     warmup_runs: int = 3,
     measure_runs: int = 10,
     max_new_tokens_eval: int = 16,
+    e2e_new_tokens: int = 32,
     output_dir: Optional[str | Path] = None,
 ) -> List[BenchmarkRecord]:
     """Run baseline + QTSM + ablation benchmarks across ratios and datasets."""
@@ -303,8 +350,12 @@ def run_benchmark_suite(
         prepared_samples = [backend.prepare_inputs(s) for s in samples]
         to_dev = getattr(backend, "to_device", lambda x: x)
         first_on_device = to_dev(prepared_samples[0])
+        if "_query_text" in prepared_samples[0]:
+            first_on_device["_query_text"] = prepared_samples[0]["_query_text"]
+        make_dec_fn = getattr(backend, "make_decoder_prefill_fn", None)
 
         # 1. Always evaluate unpruned baseline (rho = 0.0) once per dataset.
+        base_dec_fn = make_dec_fn(first_on_device) if make_dec_fn else None
         base_stats: LatencyMemoryStats = measure_ttft_and_vram(
             generate_fn=lambda: backend.generate_baseline(
                 first_on_device, max_new_tokens=1
@@ -312,7 +363,12 @@ def run_benchmark_suite(
             device=backend.device,
             warmup_runs=warmup_runs,
             measure_runs=measure_runs,
+            decoder_prefill_fn=base_dec_fn,
+            e2e_fn=lambda: backend.generate_baseline(
+                first_on_device, max_new_tokens=e2e_new_tokens
+            ),
         )
+        del base_dec_fn
         base_preds = [
             backend.generate_baseline(prep, max_new_tokens=max_new_tokens_eval)
             for prep in prepared_samples
@@ -339,6 +395,10 @@ def run_benchmark_suite(
                 tokens_after=base_stats.tokens_after,
                 token_reduction_pct=0.0,
                 extra_metrics=base_extra,
+                decoder_prefill_ms=base_stats.decoder_prefill_ms,
+                decoder_speedup=1.0,
+                e2e_mean_ms=base_stats.e2e_mean_ms,
+                e2e_speedup=1.0,
             )
         )
 
@@ -354,9 +414,13 @@ def run_benchmark_suite(
                     scoring_mode=scoring_mode,  # type: ignore[arg-type]
                     use_spatial_smoothing=use_spatial_smoothing,
                     spatial_alpha=spatial_alpha,
+                    norm_weight=norm_weight,
                 )
                 wrapper = backend.make_wrapper(pruner)
+                if hasattr(wrapper, "sync_for_timing"):
+                    wrapper.sync_for_timing = True
 
+                w_dec_fn = make_dec_fn(first_on_device, wrapper) if make_dec_fn else None
                 stats = measure_ttft_and_vram(
                     generate_fn=lambda w=wrapper: backend.generate_with_wrapper(
                         w, first_on_device, max_new_tokens=1
@@ -365,7 +429,15 @@ def run_benchmark_suite(
                     get_telemetry_fn=lambda w=wrapper: w.last_telemetry,
                     warmup_runs=warmup_runs,
                     measure_runs=measure_runs,
+                    decoder_prefill_fn=w_dec_fn,
+                    e2e_fn=lambda w=wrapper: backend.generate_with_wrapper(
+                        w, first_on_device, max_new_tokens=e2e_new_tokens
+                    ),
                 )
+                del w_dec_fn
+
+                if hasattr(wrapper, "sync_for_timing"):
+                    wrapper.sync_for_timing = False
 
                 preds = [
                     backend.generate_with_wrapper(
@@ -380,6 +452,16 @@ def run_benchmark_suite(
                 speedup = (
                     round(base_stats.ttft_mean_ms / stats.ttft_mean_ms, 2)
                     if stats.ttft_mean_ms > 0
+                    else 1.0
+                )
+                dec_speedup = (
+                    round(base_stats.decoder_prefill_ms / stats.decoder_prefill_ms, 2)
+                    if stats.decoder_prefill_ms > 0 and base_stats.decoder_prefill_ms > 0
+                    else 1.0
+                )
+                e2e_speedup = (
+                    round(base_stats.e2e_mean_ms / stats.e2e_mean_ms, 2)
+                    if stats.e2e_mean_ms > 0 and base_stats.e2e_mean_ms > 0
                     else 1.0
                 )
 
@@ -403,6 +485,10 @@ def run_benchmark_suite(
                         tokens_after=stats.tokens_after,
                         token_reduction_pct=round(stats.token_reduction_pct, 2),
                         extra_metrics=extra,
+                        decoder_prefill_ms=stats.decoder_prefill_ms,
+                        decoder_speedup=dec_speedup,
+                        e2e_mean_ms=stats.e2e_mean_ms,
+                        e2e_speedup=e2e_speedup,
                     )
                 )
 
@@ -417,8 +503,8 @@ def run_benchmark_suite(
 def format_markdown_table(records: Sequence[BenchmarkRecord]) -> str:
     """Format benchmark records as a Markdown table."""
     lines = [
-        "| Dataset | Method | $\\rho$ | Tokens | Acc (%) | Retention (%) | TTFT (ms) | Speedup | Pruner (ms) | Peak VRAM (MB) |",
-        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Dataset | Method | $\\rho$ | Tokens | Acc (%) | Ret. (%) | Dec. Prefill (ms) | E2E (ms) | TTFT (ms) | Pruner (ms) | Peak VRAM (MB) |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for r in records:
         tok_str = (
@@ -426,10 +512,12 @@ def format_markdown_table(records: Sequence[BenchmarkRecord]) -> str:
             if r.tokens_before > 0
             else "-"
         )
+        dec_str = f"{r.decoder_prefill_ms:.1f} ({r.decoder_speedup:.2f}x)" if r.decoder_prefill_ms > 0 else "-"
+        e2e_str = f"{r.e2e_mean_ms:.1f} ({r.e2e_speedup:.2f}x)" if r.e2e_mean_ms > 0 else "-"
         lines.append(
             f"| {r.dataset} | {r.method} | {r.pruning_ratio:.2f} | {tok_str} | "
-            f"{r.accuracy:.2f} | {r.retention_pct:.1f} | {r.ttft_mean_ms:.2f} | "
-            f"{r.ttft_speedup:.2f}x | {r.pruner_mean_ms:.2f} | {r.peak_vram_mb:.1f} |"
+            f"{r.accuracy:.2f} | {r.retention_pct:.1f} | {dec_str} | {e2e_str} | "
+            f"{r.ttft_mean_ms:.1f} | {r.pruner_mean_ms:.2f} | {r.peak_vram_mb:.1f} |"
         )
     return "\n".join(lines)
 
@@ -440,17 +528,19 @@ def format_latex_table(records: Sequence[BenchmarkRecord]) -> str:
         "\\begin{table}[t]",
         "\\centering",
         "\\caption{QTSM-VLM Edge Latency, VRAM, and Accuracy Retention}",
-        "\\begin{tabular}{llcccccc}",
+        "\\begin{tabular}{llccccccc}",
         "\\hline",
-        "Dataset & Method & $\\rho$ & Acc (\\%) & Ret. (\\%) & TTFT (ms) & Speedup & Peak VRAM (MB) \\\\",
+        "Dataset & Method & $\\rho$ & Acc (\\%) & Ret. (\\%) & Dec. (ms) & E2E (ms) & TTFT (ms) & Peak VRAM (MB) \\\\",
         "\\hline",
     ]
     for r in records:
         method_tex = r.method.replace("_", "\\_")
         lines.append(
             f"{r.dataset} & {method_tex} & {r.pruning_ratio:.2f} & "
-            f"{r.accuracy:.2f} & {r.retention_pct:.1f} & {r.ttft_mean_ms:.2f} & "
-            f"{r.ttft_speedup:.2f}$\\times$ & {r.peak_vram_mb:.1f} \\\\"
+            f"{r.accuracy:.2f} & {r.retention_pct:.1f} & "
+            f"{r.decoder_prefill_ms:.1f} ({r.decoder_speedup:.2f}$\\times$) & "
+            f"{r.e2e_mean_ms:.1f} ({r.e2e_speedup:.2f}$\\times$) & "
+            f"{r.ttft_mean_ms:.1f} & {r.peak_vram_mb:.1f} \\\\"
         )
     lines.extend(["\\hline", "\\end{tabular}", "\\end{table}"])
     return "\n".join(lines)
@@ -478,6 +568,10 @@ def export_results(records: Sequence[BenchmarkRecord], output_dir: str | Path) -
         "ttft_p50_ms",
         "ttft_p95_ms",
         "ttft_speedup",
+        "decoder_prefill_ms",
+        "decoder_speedup",
+        "e2e_mean_ms",
+        "e2e_speedup",
         "pruner_mean_ms",
         "peak_vram_mb",
         "dynamic_vram_mb",

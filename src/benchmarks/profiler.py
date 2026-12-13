@@ -24,6 +24,8 @@ class LatencyMemoryStats:
     tokens_before: int
     tokens_after: int
     exceeds_4gb_budget: bool
+    decoder_prefill_ms: float = 0.0
+    e2e_mean_ms: float = 0.0
 
     @property
     def token_reduction_pct(self) -> float:
@@ -67,6 +69,9 @@ def measure_ttft_and_vram(
     warmup_runs: int = 3,
     measure_runs: int = 10,
     vram_budget_mb: float = 4096.0,
+    decoder_prefill_fn: Optional[Callable[[], Any]] = None,
+    e2e_fn: Optional[Callable[[], Any]] = None,
+    e2e_runs: int = 3,
 ) -> LatencyMemoryStats:
     """Measure steady-state TTFT (ms) and peak VRAM (MB) after CUDA warmup.
 
@@ -119,6 +124,33 @@ def measure_ttft_and_vram(
         sum(pruner_samples) / len(pruner_samples) if pruner_samples else 0.0
     )
 
+    decoder_prefill_ms = 0.0
+    if decoder_prefill_fn is not None:
+        for _ in range(max(1, min(warmup_runs, 2))):
+            _ = decoder_prefill_fn()
+        _sync_cuda(device)
+        dec_samples: list[float] = []
+        for _ in range(measure_runs):
+            _sync_cuda(device)
+            t0 = time.perf_counter()
+            _ = decoder_prefill_fn()
+            _sync_cuda(device)
+            dec_samples.append((time.perf_counter() - t0) * 1000.0)
+        decoder_prefill_ms = sum(dec_samples) / len(dec_samples)
+
+    e2e_mean_ms = 0.0
+    if e2e_fn is not None:
+        _ = e2e_fn()
+        _sync_cuda(device)
+        e2e_samples: list[float] = []
+        for _ in range(max(1, e2e_runs)):
+            _sync_cuda(device)
+            t0 = time.perf_counter()
+            _ = e2e_fn()
+            _sync_cuda(device)
+            e2e_samples.append((time.perf_counter() - t0) * 1000.0)
+        e2e_mean_ms = sum(e2e_samples) / len(e2e_samples)
+
     return LatencyMemoryStats(
         ttft_mean_ms=round(ttft_mean, 3),
         ttft_p50_ms=round(_percentile(sorted_ttft, 0.50), 3),
@@ -130,4 +162,6 @@ def measure_ttft_and_vram(
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         exceeds_4gb_budget=peak_vram_mb > vram_budget_mb,
+        decoder_prefill_ms=round(decoder_prefill_ms, 3),
+        e2e_mean_ms=round(e2e_mean_ms, 3),
     )
