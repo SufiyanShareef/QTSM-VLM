@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 import torch
 
-from src.pruner import QueryGuidedTokenPruner
+from src.pruner.qtsm_pruner import QueryGuidedTokenPruner
 
 
 @dataclass

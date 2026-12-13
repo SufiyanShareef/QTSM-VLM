@@ -1,5 +1,6 @@
 """Visual token pruning modules and calibration utilities for QTSM-VLM."""
 
+from .qtsm_pruner import PruningResult, QueryGuidedTokenPruner
 from .calibrate import (
     CalibrationExample,
     calibrate_qtsm_pruner,
@@ -8,7 +9,6 @@ from .calibrate import (
     load_calibrated_pruner,
     save_calibrated_pruner,
 )
-from .qtsm_pruner import PruningResult, QueryGuidedTokenPruner
 
 __all__ = [
     "CalibrationExample",

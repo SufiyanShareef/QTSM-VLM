@@ -16,8 +16,7 @@ from typing import Literal, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from src.pruner import QueryGuidedTokenPruner
-from src.pruner.qtsm_pruner import PruningResult
+from src.pruner.qtsm_pruner import PruningResult, QueryGuidedTokenPruner
 
 
 class RandomTokenPruner(nn.Module):

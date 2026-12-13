@@ -14,7 +14,7 @@ from typing import Any, Optional, Tuple
 
 import torch
 
-from src.pruner import QueryGuidedTokenPruner
+from src.pruner.qtsm_pruner import QueryGuidedTokenPruner
 from .base import BaseQTSMWrapper, PruningTelemetry
 
 

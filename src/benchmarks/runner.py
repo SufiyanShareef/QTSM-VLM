@@ -13,7 +13,7 @@ import torch
 
 from src.models import QTSMMoondream2Wrapper, QTSMSmolVLMWrapper
 from src.models.smolvlm_wrapper import _unpack_image_features
-from src.pruner import clone_pruner_with_ratio
+from src.pruner.calibrate import clone_pruner_with_ratio
 from .baselines import PrunerMethod, build_pruner
 from .datasets import (
     VQASample,

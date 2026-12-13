@@ -15,7 +15,6 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from src.models.smolvlm_wrapper import _unpack_image_features
 from .qtsm_pruner import QueryGuidedTokenPruner
 
 
@@ -53,6 +52,8 @@ def extract_smolvlm_teacher_targets(
     ``output_attentions=True`` returns attention maps cleanly, then restores
     the previous backend (e.g., ``"sdpa"``).
     """
+    from src.models.smolvlm_wrapper import _unpack_image_features
+
     core = getattr(model, "model", model)
     image_token_id = int(
         getattr(core, "image_token_id", getattr(model.config, "image_token_id"))
