@@ -423,8 +423,8 @@ class TestModelWrappers(unittest.TestCase):
             image=torch.randn(1, 64, 16), prompt="What is in this image?"
         )
         self.assertEqual(out_classic.shape, (1, 3))
-        # 64 -> 16 visual + 5 prompt tokens = 21
-        self.assertEqual(classic_model.last_input_embeds_shape, (1, 21, 64))
+        # 64 -> 16 visual + 7 formatted prompt tokens ("Question: ... Answer:") = 23
+        self.assertEqual(classic_model.last_input_embeds_shape, (1, 23, 64))
         self.assertEqual(classic_wrapper.last_telemetry.num_visual_tokens_after, 16)
 
         # 2. Modular 2025+ backend
