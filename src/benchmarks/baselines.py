@@ -145,7 +145,7 @@ def build_pruner(
     spatial_alpha: float = 0.85,
     preserve_order: bool = True,
     seed: Optional[int] = 42,
-    norm_weight: float = 0.5,
+    norm_weight: float = 0.75,
 ) -> nn.Module:
     """Instantiate a pruner for QTSM-VLM or its ablation baselines."""
     if method == "qtsm":

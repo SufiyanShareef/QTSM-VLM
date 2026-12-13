@@ -59,7 +59,7 @@ class QueryGuidedTokenPruner(nn.Module):
         spatial_alpha: float = 0.85,
         preserve_order: bool = True,
         tile_shape: Optional[Tuple[int, int]] = None,
-        norm_weight: float = 0.5,
+        norm_weight: float = 0.75,
     ) -> None:
         """Initialize QueryGuidedTokenPruner.
 

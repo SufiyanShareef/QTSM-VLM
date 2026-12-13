@@ -267,7 +267,11 @@ class Moondream2Backend:
         return cls(model_id=model_id, model=model, tokenizer=tokenizer, device=dev)
 
     def prepare_inputs(self, sample: VQASample) -> Dict[str, Any]:
-        return {"image": sample.image, "prompt": sample.question}
+        return {
+            "image": sample.image,
+            "prompt": sample.question,
+            "_query_text": sample.raw_question or sample.question,
+        }
 
     @torch.inference_mode()
     def generate_baseline(
@@ -286,7 +290,9 @@ class Moondream2Backend:
             ).strip()
         enc = self.model.encode_image(prepared["image"])
         res = self.model.query(
-            enc, prepared["prompt"], settings={"max_tokens": max_new_tokens}
+            enc,
+            question=prepared["prompt"],
+            settings={"max_tokens": max_new_tokens},
         )
         return str(res.get("answer", res) if isinstance(res, dict) else res).strip()
 
@@ -307,6 +313,7 @@ class Moondream2Backend:
         out = wrapper.generate(
             image=prepared["image"],
             prompt=prepared["prompt"],
+            query_text=prepared.get("_query_text"),
             max_new_tokens=max_new_tokens,
         )
         if isinstance(out, dict):
@@ -351,13 +358,14 @@ def run_benchmark_suite(
     pruning_ratios: Sequence[float] = (0.0, 0.50, 0.70, 0.85),
     methods: Sequence[PrunerMethod] = ("qtsm", "random", "visual_only"),
     scoring_mode: str = "norm_guided",
-    norm_weight: float = 0.5,
+    norm_weight: float = 0.75,
     use_spatial_smoothing: bool = True,
     spatial_alpha: float = 0.85,
     warmup_runs: int = 3,
     measure_runs: int = 10,
     max_new_tokens_eval: int = 16,
     e2e_new_tokens: int = 32,
+    e2e_runs: int = 5,
     calibrated_pruner: Optional[Any] = None,
     output_dir: Optional[str | Path] = None,
 ) -> List[BenchmarkRecord]:
@@ -390,6 +398,7 @@ def run_benchmark_suite(
                 max_new_tokens=e2e_new_tokens,
                 min_new_tokens=e2e_new_tokens,
             ),
+            e2e_runs=e2e_runs,
         )
         del base_dec_fn
         base_preds = [
@@ -466,6 +475,7 @@ def run_benchmark_suite(
                         max_new_tokens=e2e_new_tokens,
                         min_new_tokens=e2e_new_tokens,
                     ),
+                    e2e_runs=e2e_runs,
                 )
                 del w_dec_fn
 

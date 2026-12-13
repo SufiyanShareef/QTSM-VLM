@@ -262,19 +262,25 @@ class _DummyMoondreamModular(nn.Module):
     def __init__(self, vocab_size: int = 256, hidden_dim: int = 64) -> None:
         super().__init__()
         self._vis_enc = nn.Linear(16, hidden_dim)
-        self._embed = nn.Embedding(vocab_size, hidden_dim)
+        self.text = nn.ModuleDict({"wte": nn.Embedding(vocab_size, hidden_dim)})
         self.last_prefill_tokens = None
         self.model = self
+
+    def _run_vision_encoder(self, image: torch.Tensor) -> torch.Tensor:
+        return self._vis_enc(image)
 
     def _prefill(self, img_embs: torch.Tensor) -> SimpleNamespace:
         self.last_prefill_tokens = img_embs.shape[0] if img_embs.ndim == 2 else img_embs.shape[1]
         return SimpleNamespace(pos=self.last_prefill_tokens, caches=[])
 
     def encode_image(self, image: torch.Tensor) -> SimpleNamespace:
-        img_embs = self._vis_enc(image)
+        img_embs = self._run_vision_encoder(image)
         return self._prefill(img_embs)
 
-    def query(self, encoded: SimpleNamespace, prompt: str, **_: Any) -> Dict[str, Any]:
+    def query(
+        self, encoded: SimpleNamespace, question: str = "", **kwargs: Any
+    ) -> Dict[str, Any]:
+        del question, kwargs
         return {"answer": "ok", "encoded_pos": encoded.pos}
 
 

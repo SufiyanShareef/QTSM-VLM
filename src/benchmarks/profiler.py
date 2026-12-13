@@ -71,7 +71,7 @@ def measure_ttft_and_vram(
     vram_budget_mb: float = 4096.0,
     decoder_prefill_fn: Optional[Callable[[], Any]] = None,
     e2e_fn: Optional[Callable[[], Any]] = None,
-    e2e_runs: int = 3,
+    e2e_runs: int = 5,
 ) -> LatencyMemoryStats:
     """Measure steady-state TTFT (ms) and peak VRAM (MB) after CUDA warmup.
 
@@ -139,11 +139,11 @@ def measure_ttft_and_vram(
         decoder_prefill_ms = sum(dec_samples) / len(dec_samples)
 
     e2e_mean_ms = 0.0
-    if e2e_fn is not None:
+    if e2e_fn is not None and e2e_runs > 0:
         _ = e2e_fn()
         _sync_cuda(device)
         e2e_samples: list[float] = []
-        for _ in range(max(1, e2e_runs)):
+        for _ in range(e2e_runs):
             _sync_cuda(device)
             t0 = time.perf_counter()
             _ = e2e_fn()
