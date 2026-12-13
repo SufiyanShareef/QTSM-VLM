@@ -262,7 +262,9 @@ class Moondream2Backend:
         if revision is not None:
             kwargs["revision"] = revision
 
-        tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token)
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_id, trust_remote_code=True, token=hf_token
+        )
         model = AutoModelForCausalLM.from_pretrained(model_id, **kwargs).to(dev).eval()
         return cls(model_id=model_id, model=model, tokenizer=tokenizer, device=dev)
 

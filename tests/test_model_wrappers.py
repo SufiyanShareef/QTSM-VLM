@@ -262,7 +262,8 @@ class _DummyMoondreamModular(nn.Module):
     def __init__(self, vocab_size: int = 256, hidden_dim: int = 64) -> None:
         super().__init__()
         self._vis_enc = nn.Linear(16, hidden_dim)
-        self.text = nn.ModuleDict({"wte": nn.Embedding(vocab_size, hidden_dim)})
+        # Match vikhyatk/moondream2 main where text.wte is an nn.Parameter
+        self.text = nn.ParameterDict({"wte": nn.Parameter(torch.randn(vocab_size, hidden_dim))})
         self.last_prefill_tokens = None
         self.model = self
 

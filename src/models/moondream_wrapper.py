@@ -97,12 +97,18 @@ class QTSMMoondream2Wrapper(BaseQTSMWrapper):
             return inner._embed(input_ids)
         if hasattr(inner, "text"):
             text_mod = inner.text
+            wte = None
             if hasattr(text_mod, "wte"):
-                return text_mod.wte(input_ids)
-            if isinstance(text_mod, torch.nn.ModuleDict) and "wte" in text_mod:
-                return text_mod["wte"](input_ids)
-            if isinstance(text_mod, dict) and "wte" in text_mod:
-                return torch.nn.functional.embedding(input_ids, text_mod["wte"])
+                wte = text_mod.wte
+            elif isinstance(
+                text_mod, (torch.nn.ModuleDict, torch.nn.ParameterDict, dict)
+            ) and "wte" in text_mod:
+                wte = text_mod["wte"]
+            if wte is not None:
+                if isinstance(wte, torch.Tensor):
+                    return torch.nn.functional.embedding(input_ids, wte)
+                if callable(wte):
+                    return wte(input_ids)
         if hasattr(self.model, "get_input_embeddings"):
             return self.model.get_input_embeddings()(input_ids)
         raise AttributeError("Could not locate Moondream2 text embedding layer")
