@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
@@ -370,6 +371,7 @@ def run_benchmark_suite(
     e2e_runs: int = 5,
     calibrated_pruner: Optional[Any] = None,
     output_dir: Optional[str | Path] = None,
+    verbose: bool = True,
 ) -> List[BenchmarkRecord]:
     """Run baseline + QTSM + ablation benchmarks across ratios and datasets."""
     records: List[BenchmarkRecord] = []
@@ -386,6 +388,7 @@ def run_benchmark_suite(
         make_dec_fn = getattr(backend, "make_decoder_prefill_fn", None)
 
         # 1. Always evaluate unpruned baseline (rho = 0.0) once per dataset.
+        t_cfg = time.perf_counter()
         base_dec_fn = make_dec_fn(first_on_device) if make_dec_fn else None
         base_stats: LatencyMemoryStats = measure_ttft_and_vram(
             generate_fn=lambda: backend.generate_baseline(
@@ -435,12 +438,22 @@ def run_benchmark_suite(
                 e2e_speedup=1.0,
             )
         )
+        if output_dir is not None:
+            export_results(records, output_dir)
+        if verbose:
+            print(
+                f"[{dataset_name}] baseline rho=0.00 | acc={base_acc:.2f}% | "
+                f"ttft={base_stats.ttft_mean_ms:.1f}ms | vram={base_stats.peak_vram_mb:.1f}MB "
+                f"({time.perf_counter() - t_cfg:.1f}s)",
+                flush=True,
+            )
 
         # 2. Evaluate each non-zero pruning ratio and method.
         for rho in pruning_ratios:
             if rho <= 0.0:
                 continue
             for method in methods:
+                t_cfg = time.perf_counter()
                 if method == "qtsm_calibrated":
                     if calibrated_pruner is None:
                         raise ValueError(
@@ -536,6 +549,15 @@ def run_benchmark_suite(
                         e2e_speedup=e2e_speedup,
                     )
                 )
+                if output_dir is not None:
+                    export_results(records, output_dir)
+                if verbose:
+                    print(
+                        f"[{dataset_name}] {method} rho={rho:.2f} ({stats.tokens_before}->{stats.tokens_after}) | "
+                        f"acc={acc:.2f}% ({retention:.1f}%) | ttft={stats.ttft_mean_ms:.1f}ms | "
+                        f"vram={stats.peak_vram_mb:.1f}MB ({time.perf_counter() - t_cfg:.1f}s)",
+                        flush=True,
+                    )
 
         del first_on_device
 
